@@ -147,10 +147,61 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write(text)
           PY
+      - name: Export complete fetched daily bars
+        if: steps.market.outputs.run == 'true'
+        env:
+          EXPECTED_DATE: ${{ steps.market.outputs.expected }}
+        run: |
+          python - <<'PY'
+          import math, os, re, sqlite3
+          from pathlib import Path
+
+          summary = Path("stock-daily.md").read_text(encoding="utf-8")
+          symbols = re.findall(r"^\| ([A-Z][A-Z0-9.-]{0,9}) \| \d{4}-\d{2}-\d{2} \|", summary, re.M)
+          if not symbols:
+              raise SystemExit("摘要没有可导出的行情。")
+          sections = [summary.rstrip(), "", "## 本次拉取的完整日线",
+                      "日期按美东交易日显示；价格单位为美元。均线用已拉取日线计算，数据不足时标为「—」。"]
+          def valid(v):
+              return v is not None and math.isfinite(v)
+          def price(v):
+              return f"{v:,.2f}" if valid(v) else "—"
+          with sqlite3.connect(os.environ["DATABASE_PATH"]) as db:
+              for symbol in symbols:
+                  rows = db.execute(
+                      "SELECT date, open, high, low, close, volume FROM stock_daily "
+                      "WHERE code = ? AND date <= ? ORDER BY date",
+                      (symbol, os.environ["EXPECTED_DATE"]),
+                  ).fetchall()
+                  if not rows:
+                      raise SystemExit(f"{symbol}：没有可导出的记录。")
+                  closes = [row[4] for row in rows]
+                  sections.extend(["", f"### {symbol}｜{len(rows)} 条｜{rows[0][0]} 至 {rows[-1][0]}", "",
+                                   "| 日期 | 开盘 | 最高 | 最低 | 收盘 | 日涨跌 | 成交量（股） | MA5 | MA20 |",
+                                   "|---|---:|---:|---:|---:|---:|---:|---:|---:|"])
+                  table = []
+                  for i, (day, op, hi, lo, close, volume) in enumerate(rows):
+                      prev = closes[i - 1] if i else None
+                      change = f"{(close / prev - 1) * 100:+.2f}%" if valid(close) and valid(prev) and prev > 0 else "—"
+                      ma = []
+                      for n in (5, 20):
+                          window = closes[max(0, i + 1 - n):i + 1]
+                          ma.append(price(sum(window) / n) if len(window) == n and all(valid(x) for x in window) else "—")
+                      vol = f"{int(volume):,}" if valid(volume) and volume >= 0 else "—"
+                      table.append(f"| {day} | {price(op)} | {price(hi)} | {price(lo)} | {price(close)} | {change} | {vol} | {ma[0]} | {ma[1]} |")
+                  sections.extend(reversed(table))
+          text = "\n".join(sections) + "\n"
+          Path("stock-daily-full.md").write_text(text, encoding="utf-8")
+          print("DOT_DAILY_FULL_BEGIN")
+          print(text, end="")
+          print("DOT_DAILY_FULL_END")
+          PY
       - uses: actions/upload-artifact@v6
         if: steps.market.outputs.run == 'true'
         with:
           name: us-close-daily-${{ github.run_number }}
-          path: stock-daily.md
+          path: |
+            stock-daily.md
+            stock-daily-full.md
           if-no-files-found: error
           retention-days: 14
