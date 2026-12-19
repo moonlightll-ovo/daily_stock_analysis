@@ -1,23 +1,27 @@
-name: SPCX 完整分析（手动验收）
+name: 股票完整分析（手动验收）
 
 on:
   workflow_dispatch:
+    inputs:
+      stocks:
+        description: '股票代码，最多 5 只，用英文逗号分隔（例如 AAPL,MSFT）'
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: spcx-full-analysis-test
+  group: stock-analysis-manual-test
   cancel-in-progress: false
 
 jobs:
   test:
     if: github.repository == 'moonlightll-ovo/daily_stock_analysis'
     runs-on: ubuntu-24.04
-    environment: SPCX-FULL-TEST
+    environment: STOCK-ANALYSIS-TEST
     timeout-minutes: 15
     env:
-      STOCK_LIST: SPCX
       REPORT_TYPE: full
       ENABLE_FUNDAMENTAL_PIPELINE: 'true'
       ENABLE_REALTIME_QUOTE: 'false'
@@ -34,29 +38,44 @@ jobs:
           cache: pip
       - name: Check credentials and run analysis without notifications
         env:
-          ANSPIRE_API_KEYS: ${{ secrets.SPCX_FULL_TEST_ANSPIRE_KEY }}
-          OPENAI_API_KEY: ${{ secrets.SPCX_FULL_TEST_OPENAI_KEY }}
-          TAVILY_API_KEYS: ${{ secrets.SPCX_FULL_TEST_TAVILY_KEY }}
+          REQUESTED_STOCKS: ${{ inputs.stocks }}
+          ANSPIRE_API_KEYS: ${{ secrets.STOCK_ANALYSIS_ANSPIRE_KEY }}
+          OPENAI_API_KEY: ${{ secrets.STOCK_ANALYSIS_OPENAI_KEY }}
+          TAVILY_API_KEYS: ${{ secrets.STOCK_ANALYSIS_TAVILY_KEY }}
         run: |
-          if [[ -z "$ANSPIRE_API_KEYS" && ( -z "$OPENAI_API_KEY" || -z "$TAVILY_API_KEYS" ) ]]; then
-            echo "::error::In SPCX-FULL-TEST, configure SPCX_FULL_TEST_ANSPIRE_KEY, or both SPCX_FULL_TEST_OPENAI_KEY and SPCX_FULL_TEST_TAVILY_KEY."
+          symbols="${REQUESTED_STOCKS// /}"
+          symbols="${symbols^^}"
+          if [[ ! "$symbols" =~ ^[A-Z0-9^][A-Z0-9.=-]{0,14}(,[A-Z0-9^][A-Z0-9.=-]{0,14}){0,4}$ ]]; then
+            echo "::error::Enter 1 to 5 stock symbols separated by commas."
             exit 1
           fi
-          export ENV_FILE="$RUNNER_TEMP/spcx-full-test.env"
-          export DATABASE_PATH="$RUNNER_TEMP/spcx-full-test.sqlite"
+          export STOCK_LIST="$symbols"
+          if [[ -z "$ANSPIRE_API_KEYS" && ( -z "$OPENAI_API_KEY" || -z "$TAVILY_API_KEYS" ) ]]; then
+            echo "::error::In STOCK-ANALYSIS-TEST, configure STOCK_ANALYSIS_ANSPIRE_KEY, or both STOCK_ANALYSIS_OPENAI_KEY and STOCK_ANALYSIS_TAVILY_KEY."
+            exit 1
+          fi
+          export ENV_FILE="$RUNNER_TEMP/stock-analysis-test.env"
+          export DATABASE_PATH="$RUNNER_TEMP/stock-analysis-test.sqlite"
           touch "$ENV_FILE"
           python -m pip install -r requirements.txt
-          python main.py --stocks SPCX --force-run --no-notify --no-market-review
+          python main.py --stocks "$STOCK_LIST" --force-run --no-notify --no-market-review
           report="$(find reports -maxdepth 1 -name 'report_*.md' -type f -size +0c -print -quit 2>/dev/null || true)"
-          if [[ -z "$report" ]] || ! grep -Fq 'SPCX' "$report"; then
-            echo "::error::No non-empty SPCX analysis report was generated; inspect model and provider errors above."
+          if [[ -z "$report" ]]; then
+            echo "::error::No non-empty analysis report was generated; inspect model and provider errors above."
             exit 1
           fi
-          cp "$report" spcx-full-test-report.md
-          printf 'SPCX test report generated. Check news links, financial reporting dates and unsupported claims before using the report.\n' >> "$GITHUB_STEP_SUMMARY"
+          IFS=',' read -ra codes <<< "$STOCK_LIST"
+          for code in "${codes[@]}"; do
+            if ! grep -Fqi -- "$code" "$report"; then
+              echo "::error::Generated report is missing a requested symbol. Check provider and model results."
+              exit 1
+            fi
+          done
+          cp "$report" stock-analysis-test-report.md
+          printf 'Stock analysis test report generated. Check news links, financial reporting dates and unsupported claims before using the report.\n' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v6
         with:
-          name: spcx-full-test-report
-          path: spcx-full-test-report.md
+          name: stock-analysis-test-report
+          path: stock-analysis-test-report.md
           if-no-files-found: error
           retention-days: 7
