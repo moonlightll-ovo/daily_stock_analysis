@@ -28,8 +28,6 @@ jobs:
     timeout-minutes: 12
     env:
       REQUESTED_STOCKS: ${{ inputs.stocks || vars.US_DAILY_STOCKS || 'AAPL' }}
-      ENV_FILE: ${{ runner.temp }}/stock-daily.env
-      DATABASE_PATH: ${{ runner.temp }}/stock-daily.sqlite
       LITELLM_LOCAL_MODEL_COST_MAP: 'True'
       YFINANCE_PRIORITY: '0'
       ENABLE_REALTIME_QUOTE: 'false'
@@ -46,6 +44,9 @@ jobs:
           cache: pip
       - name: Install project dependencies
         run: python -m pip install -r requirements.txt
+      - name: Prepare isolated state paths
+        run: |
+          printf 'ENV_FILE=%s/stock-daily.env\nDATABASE_PATH=%s/stock-daily.sqlite\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Check market session and stock codes
         id: market
         run: |
