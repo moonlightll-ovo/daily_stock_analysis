@@ -7,6 +7,10 @@ on:
         description: '股票代码，最多 5 只，用英文逗号分隔（例如 AAPL,MSFT）'
         required: true
         type: string
+      search_only:
+        description: '只测试 Tavily 搜索（不调用 AI，限 1 只）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,7 +40,54 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
+      - name: Test Tavily search only
+        if: inputs.search_only
+        env:
+          REQUESTED_STOCKS: ${{ inputs.stocks }}
+          TAVILY_API_KEYS: ${{ secrets.STOCK_ANALYSIS_TAVILY_KEY }}
+        run: |
+          if [[ -z "$TAVILY_API_KEYS" ]]; then
+            echo "::error::STOCK_ANALYSIS_TAVILY_KEY is missing."
+            exit 1
+          fi
+          python -m pip install -r requirements.txt
+          python - <<'PY'
+          import json
+          import os
+          import re
+          from urllib.parse import urlsplit
+          from src.search_service import TavilySearchProvider
+
+          symbol = os.environ["REQUESTED_STOCKS"].strip().upper()
+          if not re.fullmatch(r"[A-Z0-9^][A-Z0-9.=-]{0,14}", symbol):
+              raise SystemExit("Enter one ticker for the Tavily search test.")
+          key = os.environ["TAVILY_API_KEYS"].strip()
+          result = TavilySearchProvider([key]).search(
+              f"{symbol} stock company news earnings announcements",
+              max_results=5, days=7, topic="news",
+          )
+          if not result.success:
+              msg = (result.error_message or "").lower()
+              reason = ("invalid or unauthorized key" if any(x in msg for x in ("401", "unauthorized", "invalid api key"))
+                        else "usage limit" if any(x in msg for x in ("429", "quota", "rate limit", "432", "usage limit"))
+                        else "provider request failed")
+              raise SystemExit(f"Tavily search failed: {reason}.")
+          rows = []
+          for item in result.results:
+              url = urlsplit(item.url)
+              if url.scheme not in ("https", "http") or not url.hostname or url.username or url.password:
+                  continue
+              safe_url = url._replace(query="", fragment="").geturl()
+              row = {"title": " ".join(item.title.split())[:240], "url": safe_url,
+                     "source": url.hostname, "published": item.published_date}
+              if key not in json.dumps(row, ensure_ascii=False):
+                  rows.append(row)
+          print("DOT_TAVILY_RESULT " + json.dumps({"ticker": symbol, "results": rows}, ensure_ascii=True))
+          if not rows:
+              raise SystemExit("Tavily returned no usable results for this request.")
+          PY
       - name: Check credentials and run analysis without notifications
+        if: "!inputs.search_only"
         env:
           REQUESTED_STOCKS: ${{ inputs.stocks }}
           ANSPIRE_API_KEYS: ${{ secrets.STOCK_ANALYSIS_ANSPIRE_KEY }}
@@ -74,6 +125,7 @@ jobs:
           cp "$report" stock-analysis-test-report.md
           printf 'Stock analysis test report generated. Check news links, financial reporting dates and unsupported claims before using the report.\n' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v6
+        if: "!inputs.search_only"
         with:
           name: stock-analysis-test-report
           path: stock-analysis-test-report.md
