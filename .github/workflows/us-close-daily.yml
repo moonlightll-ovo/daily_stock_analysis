@@ -1,0 +1,152 @@
+name: 美股收盘日报（核对版）
+
+on:
+  workflow_dispatch:
+    inputs:
+      stocks:
+        description: 美股代码，逗号分隔
+        required: false
+        default: AAPL
+        type: string
+  schedule:
+    - cron: '15 22 * * 1-5'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/us-close-daily.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: us-close-daily
+  cancel-in-progress: false
+
+jobs:
+  report:
+    if: github.repository == 'moonlightll-ovo/daily_stock_analysis'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      REQUESTED_STOCKS: ${{ inputs.stocks || vars.US_DAILY_STOCKS || 'AAPL' }}
+      ENV_FILE: ${{ runner.temp }}/stock-daily.env
+      DATABASE_PATH: ${{ runner.temp }}/stock-daily.sqlite
+      LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+      YFINANCE_PRIORITY: '0'
+      ENABLE_REALTIME_QUOTE: 'false'
+      ENABLE_CHIP_DISTRIBUTION: 'false'
+      ENABLE_FUNDAMENTAL_PIPELINE: 'false'
+      SEARXNG_PUBLIC_INSTANCES_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install project dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Check market session and stock codes
+        id: market
+        run: |
+          python - <<'PY'
+          import os, re
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          import exchange_calendars as xcals
+          import pandas as pd
+
+          raw = os.environ["REQUESTED_STOCKS"].strip().upper()
+          symbols = list(dict.fromkeys(x.strip() for x in raw.split(",")))
+          if not 1 <= len(symbols) <= 6 or any(not re.fullmatch(r"[A-Z][A-Z0-9]{0,5}(?:[-.][A-Z]{1,2})?", s) for s in symbols):
+              raise SystemExit("请填写 1–6 个美股代码，例如 AAPL,MSFT。")
+          cal = xcals.get_calendar("XNYS")
+          now = datetime.now(ZoneInfo("America/New_York"))
+          today = pd.Timestamp(now.date())
+          event = os.environ["GITHUB_EVENT_NAME"]
+          is_session = cal.is_session(today)
+          if event == "schedule" and (not is_session or pd.Timestamp(now) < cal.session_close(today)):
+              print("美股休市或未收盘，跳过日报。")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                  f.write("美股休市或未收盘，本次不生成日报。\n")
+              raise SystemExit(0)
+          target = cal.date_to_session(today, direction="previous")
+          if is_session and pd.Timestamp(now) < cal.session_close(today):
+              target = cal.previous_session(target)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"run=true\nexpected={target.date()}\n")
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"STOCK_LIST={','.join(symbols)}\n")
+          PY
+      - name: Fetch real daily bars through the project
+        if: steps.market.outputs.run == 'true'
+        run: |
+          touch "$ENV_FILE"
+          python main.py --stocks "$STOCK_LIST" --force-run --dry-run --no-notify --no-market-review
+      - name: Build verified Markdown report
+        if: steps.market.outputs.run == 'true'
+        env:
+          EXPECTED_DATE: ${{ steps.market.outputs.expected }}
+        run: |
+          python - <<'PY'
+          import math, os, sqlite3
+          from pathlib import Path
+
+          expected = os.environ["EXPECTED_DATE"]
+          event = os.environ["GITHUB_EVENT_NAME"]
+          db_path = Path(os.environ["DATABASE_PATH"])
+          if not db_path.is_file():
+              raise SystemExit("项目未生成行情数据库。")
+          notes = []
+          lines = [
+              "# 美股收盘日报",
+              f"目标交易日：{expected}（美东）｜本报告只列行情与按日线计算的指标，不是交易指令。",
+              "",
+              "| 标的 | 数据日期 | 收盘价（USD） | 日涨跌 | 成交量（股） | MA5 | MA20 | 数据源 |",
+              "|---|---|---:|---:|---:|---:|---:|---|",
+          ]
+          def valid(v):
+              return v is not None and math.isfinite(v)
+          def price(v):
+              return f"{v:,.2f}" if valid(v) else "—"
+          count = 0
+          with sqlite3.connect(db_path) as db:
+              for symbol in os.environ["STOCK_LIST"].split(","):
+                  rows = db.execute(
+                      "SELECT date, close, volume, data_source FROM stock_daily "
+                      "WHERE code = ? AND date <= ? ORDER BY date DESC LIMIT 20",
+                      (symbol, expected),
+                  ).fetchall()
+                  if not rows or not valid(rows[0][1]) or rows[0][1] <= 0:
+                      notes.append(f"{symbol}：未取得有效日线。")
+                      continue
+                  day, close, volume, source = rows[0]
+                  if day != expected:
+                      notes.append(f"{symbol}：最新可用日线为 {day}，不是目标日 {expected}。")
+                      if event == "schedule":
+                          continue
+                  closes = [x[1] for x in rows]
+                  prev = closes[1] if len(closes) > 1 else None
+                  change = f"{(close / prev - 1) * 100:+.2f}%" if valid(prev) and prev > 0 else "—"
+                  ma = [price(sum(closes[:n]) / n) if len(closes) >= n and all(valid(v) for v in closes[:n]) else "—" for n in (5, 20)]
+                  safe_source = source if source in {"YfinanceFetcher", "FutuFetcher", "LongbridgeFetcher", "TickFlowFetcher"} else "项目行情源"
+                  lines.append(f"| {symbol} | {day} | {price(close)} | {change} | {int(volume):,} | {ma[0]} | {ma[1]} | {safe_source} |" if valid(volume) and volume >= 0 else f"| {symbol} | {day} | {price(close)} | {change} | — | {ma[0]} | {ma[1]} | {safe_source} |")
+                  count += 1
+          if notes:
+              lines.extend(["", "## 数据缺口", *[f"- {s}" for s in notes]])
+          if count == 0:
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                  f.write("### 未发布日报：没有符合条件的行情\n" + "\n".join(notes) + "\n")
+              raise SystemExit("没有可验证的行情，未发布日报。")
+          text = "\n".join(lines) + "\n"
+          Path("stock-daily.md").write_text(text, encoding="utf-8")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(text)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: steps.market.outputs.run == 'true'
+        with:
+          name: us-close-daily-${{ github.run_number }}
+          path: stock-daily.md
+          if-no-files-found: error
+          retention-days: 14
