@@ -63,7 +63,7 @@ jobs:
           import json
           import os
           import re
-          from urllib.parse import urlsplit
+          from urllib.parse import parse_qs, urlsplit
           from tavily import TavilyClient
           
           symbol = os.environ["REQUESTED_STOCKS"].strip().upper()
@@ -102,9 +102,15 @@ jobs:
                       continue
                   if route == "primary" and not any(host == h or host.endswith("." + h) for h in official_hosts):
                       continue
+                  clean = u._replace(query="", fragment="")
+                  if host in ("sec.gov", "www.sec.gov") and u.path.rstrip("/") == "/ix":
+                      doc = parse_qs(u.query).get("doc", [""])[0]
+                      if not re.fullmatch(r"/Archives/edgar/data/[0-9]+/[0-9]+/[A-Za-z0-9_.-]+", doc):
+                          continue
+                      clean = clean._replace(path=doc)
                   row = {
                       "title": " ".join((item.get("title") or "").split())[:240],
-                      "url": u._replace(query="", fragment="").geturl(),
+                      "url": clean.geturl(),
                       "source": host,
                       "published": item.get("published_date") or item.get("publishedDate"),
                   }
