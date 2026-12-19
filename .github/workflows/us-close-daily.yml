@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
-      REQUESTED_STOCKS: ${{ inputs.stocks || vars.US_DAILY_STOCKS || 'AAPL' }}
+      REQUESTED_STOCKS: ${{ inputs.stocks || (github.event_name == 'push' && 'SPCX') || vars.US_DAILY_STOCKS || 'AAPL' }}
       LITELLM_LOCAL_MODEL_COST_MAP: 'True'
       YFINANCE_PRIORITY: '0'
       ENABLE_REALTIME_QUOTE: 'false'
