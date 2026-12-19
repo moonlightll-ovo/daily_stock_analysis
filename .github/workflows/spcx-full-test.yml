@@ -11,6 +11,12 @@ on:
         description: '只测试 Tavily 搜索（不调用 AI，限 1 只）'
         type: boolean
         default: false
+      issuer:
+        description: '只搜索时可选：公司全名（帮助排除同名标的）'
+        type: string
+      ir_domain:
+        description: '只搜索时可选：公司投资者关系域名（不填则官方搜索只查 SEC）'
+        type: string
 
 permissions:
   contents: read
@@ -45,46 +51,69 @@ jobs:
         env:
           REQUESTED_STOCKS: ${{ inputs.stocks }}
           TAVILY_API_KEYS: ${{ secrets.STOCK_ANALYSIS_TAVILY_KEY }}
+          SEARCH_ISSUER: ${{ inputs.issuer }}
+          SEARCH_IR_DOMAIN: ${{ inputs.ir_domain }}
         run: |
           if [[ -z "$TAVILY_API_KEYS" ]]; then
             echo "::error::STOCK_ANALYSIS_TAVILY_KEY is missing."
             exit 1
           fi
-          python -m pip install -r requirements.txt
+          python -m pip install 'tavily-python>=0.7.0'
           python - <<'PY'
           import json
           import os
           import re
           from urllib.parse import urlsplit
-          from src.search_service import TavilySearchProvider
-
+          from tavily import TavilyClient
+          
           symbol = os.environ["REQUESTED_STOCKS"].strip().upper()
           if not re.fullmatch(r"[A-Z0-9^][A-Z0-9.=-]{0,14}", symbol):
               raise SystemExit("Enter one ticker for the Tavily search test.")
+          issuer = " ".join(os.environ.get("SEARCH_ISSUER", "").split())[:90] or symbol
+          domain = os.environ.get("SEARCH_IR_DOMAIN", "").strip().lower()
+          if domain and not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}", domain):
+              raise SystemExit("Enter an investor relations hostname without a URL path.")
+          official_hosts = ["sec.gov"] + ([domain] if domain and domain != "sec.gov" else [])
           key = os.environ["TAVILY_API_KEYS"].strip()
-          result = TavilySearchProvider([key]).search(
-              f"{symbol} stock company news earnings announcements",
-              max_results=5, days=7, topic="news",
+          client = TavilyClient(api_key=key)
+          routes = (
+              ("primary", f"{issuer} {symbol} 8-K 10-Q investor relations press release", "general",
+               dict(include_domains=official_hosts, time_range="year")),
+              ("news", f"{issuer} {symbol} earnings contract company developments", "news",
+               dict(time_range="week", exclude_domains=["robinhood.com", "tavily.com"])),
           )
-          if not result.success:
-              msg = (result.error_message or "").lower()
-              reason = ("invalid or unauthorized key" if any(x in msg for x in ("401", "unauthorized", "invalid api key"))
-                        else "usage limit" if any(x in msg for x in ("429", "quota", "rate limit", "432", "usage limit"))
-                        else "provider request failed")
-              raise SystemExit(f"Tavily search failed: {reason}.")
-          rows = []
-          for item in result.results:
-              url = urlsplit(item.url)
-              if url.scheme not in ("https", "http") or not url.hostname or url.username or url.password:
+          results = {}
+          errors = {}
+          for route, query, topic, filters in routes:
+              try:
+                  payload = client.search(query=query, topic=topic, search_depth="basic",
+                                          max_results=5, include_answer=False, include_raw_content=False, **filters)
+              except Exception as exc:
+                  msg = str(exc).lower()
+                  errors[route] = ("key rejected" if any(x in msg for x in ("401", "unauthorized", "invalid api key"))
+                                   else "usage limit" if any(x in msg for x in ("429", "quota", "rate limit", "432"))
+                                   else type(exc).__name__)
                   continue
-              safe_url = url._replace(query="", fragment="").geturl()
-              row = {"title": " ".join(item.title.split())[:240], "url": safe_url,
-                     "source": url.hostname, "published": item.published_date}
-              if key not in json.dumps(row, ensure_ascii=False):
-                  rows.append(row)
-          print("DOT_TAVILY_RESULT " + json.dumps({"ticker": symbol, "results": rows}, ensure_ascii=True))
-          if not rows:
-              raise SystemExit("Tavily returned no usable results for this request.")
+              rows = []
+              for item in payload.get("results", []):
+                  u = urlsplit(item.get("url", ""))
+                  host = u.hostname
+                  if u.scheme not in ("http", "https") or not host or u.username or u.password:
+                      continue
+                  if route == "primary" and not any(host == h or host.endswith("." + h) for h in official_hosts):
+                      continue
+                  row = {
+                      "title": " ".join((item.get("title") or "").split())[:240],
+                      "url": u._replace(query="", fragment="").geturl(),
+                      "source": host,
+                      "published": item.get("published_date") or item.get("publishedDate"),
+                  }
+                  if key not in json.dumps(row, ensure_ascii=False):
+                      rows.append(row)
+              results[route] = rows
+          print("DOT_TAVILY_SPLIT " + json.dumps({"ticker": symbol, "results": results, "errors": errors}, ensure_ascii=True))
+          if errors or not any(results.values()):
+              raise SystemExit("At least one query failed or neither query had usable results.")
           PY
       - name: Check credentials and run analysis without notifications
         if: "!inputs.search_only"
